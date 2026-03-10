@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# A Python reimplementation of https://github.com/itaysk/kubectl-neat
+# Requires only Python 3.7+ standard library and PyYAML.
+
+import argparse
+import copy
+import json
+import subprocess
+import sys
+
+import yaml
+
+VERSION = "2.0.0"
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main():
+    if len(sys.argv) > 1:
+        if sys.argv[1] == "version":
+            print(f"kubectl-neat version: {VERSION}")
+            return
+        if sys.argv[1] == "get":
+            return _cmd_get(sys.argv[2:])
+
+    parser = argparse.ArgumentParser(
+        prog="kubectl-neat",
+        description="Remove clutter from Kubernetes manifests.",
+        epilog=(
+            "examples:\n"
+            "  kubectl get pod mypod -o yaml | kubectl neat\n"
+            "  kubectl neat -f ./my-pod.json -o yaml\n"
+            "  kubectl neat get -- pod mypod -oyaml\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "-f", "--file", default="-",
+        help="file path to neat, or - for stdin (default: stdin)",
+    )
+    parser.add_argument(
+        "-o", "--output", default=None, choices=["yaml", "json"],
+        help="output format (default: same as input)",
+    )
+    args = parser.parse_args()
+
+    if args.file == "-":
+        data = sys.stdin.read()
+    else:
+        with open(args.file) as f:
+            data = f.read()
+
+    sys.stdout.write(neat_yaml_or_json(data, args.output or "same"))
+
+
+def _cmd_get(argv):
+    """Run ``kubectl get``, then neat the output."""
+    if "--" in argv:
+        idx = argv.index("--")
+        neat_argv, kubectl_argv = argv[:idx], argv[idx + 1:]
+    else:
+        neat_argv, kubectl_argv = [], argv
+
+    # Parse the neat-side -o flag.
+    output_format = "yaml"
+    i = 0
+    while i < len(neat_argv):
+        if neat_argv[i] in ("-o", "--output") and i + 1 < len(neat_argv):
+            output_format = neat_argv[i + 1]
+            i += 2
+        elif neat_argv[i].startswith("-o") and len(neat_argv[i]) > 2:
+            output_format = neat_argv[i][2:]
+            i += 1
+        else:
+            i += 1
+
+    # If the user explicitly asked kubectl for json, honour that.
+    for arg in kubectl_argv:
+        if arg in ("-ojson", "--output=json"):
+            output_format = "json"
+
+    cmd = ["kubectl", "get", "-o", "json"] + kubectl_argv
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        print("error: kubectl not found in PATH", file=sys.stderr)
+        sys.exit(1)
+
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        sys.exit(result.returncode)
+
+    sys.stdout.write(neat_yaml_or_json(result.stdout, output_format))
+
+
+# ---------------------------------------------------------------------------
+# Format detection / conversion
+# ---------------------------------------------------------------------------
+
+def _is_json(text):
+    stripped = text.lstrip()
+    return stripped[:1] in ("{", "[")
+
+
+def neat_yaml_or_json(data, output_format="same"):
+    """Parse *data* (YAML or JSON), neat it, return in *output_format*."""
+    data = data.strip()
+    if not data:
+        return ""
+
+    input_is_json = _is_json(data)
+
+    resource = json.loads(data) if input_is_json else yaml.safe_load(data)
+    if not isinstance(resource, dict):
+        return data + "\n"
+
+    resource = neat(resource)
+
+    if output_format == "json" or (output_format == "same" and input_is_json):
+        return json.dumps(resource, indent=4, ensure_ascii=False) + "\n"
+    return yaml.dump(resource, default_flow_style=False, sort_keys=False,
+                     allow_unicode=True)
+
+
+# ---------------------------------------------------------------------------
+# Core neating
+# ---------------------------------------------------------------------------
+
+def neat(resource):
+    """Return a cleaned-up copy of a Kubernetes resource *dict*."""
+    if not isinstance(resource, dict):
+        return resource
+
+    resource = copy.deepcopy(resource)
+    kind = resource.get("kind", "")
+
+    # Lists: neat each item, then clean list metadata only.
+    if kind == "List":
+        resource["items"] = [neat(item) for item in resource.get("items", [])]
+        _neat_metadata(resource)
+        return resource
+
+    _neat_defaults(resource)
+    _neat_scheduler(resource)
+    if kind == "Pod":
+        _neat_service_account(resource)
+    _neat_metadata(resource)
+    resource.pop("status", None)
+    _neat_empty(resource)
+    return resource
+
+
+# ---------------------------------------------------------------------------
+# Metadata
+# ---------------------------------------------------------------------------
+
+_METADATA_KEEP = ("name", "namespace", "labels", "annotations")
+
+
+def _neat_metadata(resource):
+    meta = resource.get("metadata")
+    if not isinstance(meta, dict):
+        return
+    ann = meta.get("annotations")
+    if isinstance(ann, dict):
+        ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+    resource["metadata"] = {k: meta[k] for k in _METADATA_KEEP if k in meta}
+
+
+# ---------------------------------------------------------------------------
+# Scheduler
+# ---------------------------------------------------------------------------
+
+def _neat_scheduler(resource):
+    spec = resource.get("spec")
+    if isinstance(spec, dict):
+        spec.pop("nodeName", None)
+
+
+# ---------------------------------------------------------------------------
+# ServiceAccount artifacts
+# ---------------------------------------------------------------------------
+
+def _neat_service_account(resource):
+    spec = resource.get("spec")
+    if not isinstance(spec, dict):
+        return
+
+    vols = spec.get("volumes")
+    if isinstance(vols, list):
+        spec["volumes"] = [
+            v for v in vols
+            if not _has_name_prefix(v, "default-token-")
+        ]
+
+    for key in ("containers", "initContainers"):
+        containers = spec.get(key)
+        if not isinstance(containers, list):
+            continue
+        for c in containers:
+            if not isinstance(c, dict):
+                continue
+            vms = c.get("volumeMounts")
+            if isinstance(vms, list):
+                c["volumeMounts"] = [
+                    vm for vm in vms
+                    if not _has_name_prefix(vm, "default-token-")
+                ]
+
+    spec.pop("serviceAccount", None)
+
+
+def _has_name_prefix(d, prefix):
+    return (isinstance(d, dict)
+            and isinstance(d.get("name"), str)
+            and d["name"].startswith(prefix))
+
+
+# ---------------------------------------------------------------------------
+# Known defaults
+# ---------------------------------------------------------------------------
+
+def _del_default(d, key, default):
+    """Delete *key* from *d* when its value equals *default*."""
+    if key in d and d[key] == default:
+        del d[key]
+
+
+def _image_pull_policy_default(image):
+    if not isinstance(image, str) or ":" not in image:
+        return "Always"
+    tag = image.rsplit(":", 1)[1]
+    if "/" in tag:          # colon was registry host:port, not a tag
+        return "Always"
+    return "Always" if tag == "latest" else "IfNotPresent"
+
+
+def _neat_container_defaults(container):
+    if not isinstance(container, dict):
+        return
+    _del_default(container, "imagePullPolicy",
+                 _image_pull_policy_default(container.get("image", "")))
+    _del_default(container, "terminationMessagePath", "/dev/termination-log")
+    _del_default(container, "terminationMessagePolicy", "File")
+    _del_default(container, "resources", {})
+    ports = container.get("ports")
+    if isinstance(ports, list):
+        for p in ports:
+            if isinstance(p, dict):
+                _del_default(p, "protocol", "TCP")
+
+
+def _neat_pod_spec_defaults(spec):
+    if not isinstance(spec, dict):
+        return
+    _del_default(spec, "dnsPolicy", "ClusterFirst")
+    _del_default(spec, "enableServiceLinks", True)
+    _del_default(spec, "restartPolicy", "Always")
+    _del_default(spec, "schedulerName", "default-scheduler")
+    _del_default(spec, "securityContext", {})
+    _del_default(spec, "terminationGracePeriodSeconds", 30)
+    for key in ("containers", "initContainers"):
+        containers = spec.get(key)
+        if isinstance(containers, list):
+            for c in containers:
+                _neat_container_defaults(c)
+
+
+def _neat_defaults(resource):
+    kind = resource.get("kind", "")
+    spec = resource.get("spec")
+    if not isinstance(spec, dict):
+        return
+
+    if kind == "Pod":
+        _neat_pod_spec_defaults(spec)
+
+    elif kind in ("Deployment", "ReplicaSet", "DaemonSet", "StatefulSet", "Job"):
+        tmpl = spec.get("template")
+        if isinstance(tmpl, dict):
+            _neat_pod_spec_defaults(tmpl.get("spec"))
+        if kind == "Deployment":
+            _del_default(spec, "revisionHistoryLimit", 10)
+            _del_default(spec, "progressDeadlineSeconds", 600)
+            st = spec.get("strategy")
+            if isinstance(st, dict):
+                _del_default(st, "type", "RollingUpdate")
+                ru = st.get("rollingUpdate")
+                if isinstance(ru, dict):
+                    _del_default(ru, "maxSurge", "25%")
+                    _del_default(ru, "maxUnavailable", "25%")
+        elif kind == "StatefulSet":
+            _del_default(spec, "revisionHistoryLimit", 10)
+            _del_default(spec, "podManagementPolicy", "OrderedReady")
+            us = spec.get("updateStrategy")
+            if isinstance(us, dict):
+                _del_default(us, "type", "RollingUpdate")
+        elif kind == "DaemonSet":
+            _del_default(spec, "revisionHistoryLimit", 10)
+            us = spec.get("updateStrategy")
+            if isinstance(us, dict):
+                _del_default(us, "type", "RollingUpdate")
+
+    elif kind == "CronJob":
+        jt = spec.get("jobTemplate")
+        if isinstance(jt, dict):
+            js = jt.get("spec")
+            if isinstance(js, dict):
+                tmpl = js.get("template")
+                if isinstance(tmpl, dict):
+                    _neat_pod_spec_defaults(tmpl.get("spec"))
+
+    elif kind == "Service":
+        _del_default(spec, "sessionAffinity", "None")
+        _del_default(spec, "type", "ClusterIP")
+        ports = spec.get("ports")
+        if isinstance(ports, list):
+            for p in ports:
+                if isinstance(p, dict):
+                    _del_default(p, "protocol", "TCP")
+                    if ("targetPort" in p and "port" in p
+                            and p["targetPort"] == p["port"]):
+                        del p["targetPort"]
+
+    elif kind == "PersistentVolume":
+        _del_default(spec, "volumeMode", "Filesystem")
+        hp = spec.get("hostPath")
+        if isinstance(hp, dict):
+            _del_default(hp, "type", "")
+
+    elif kind == "PersistentVolumeClaim":
+        _del_default(spec, "volumeMode", "Filesystem")
+
+
+# ---------------------------------------------------------------------------
+# Empty removal
+# ---------------------------------------------------------------------------
+
+def _neat_empty(resource):
+    """Recursively remove empty ``{}`` and ``[]`` values."""
+    if not isinstance(resource, dict):
+        return
+    to_del = []
+    for key, val in resource.items():
+        if isinstance(val, dict):
+            _neat_empty(val)
+            if not val:
+                to_del.append(key)
+        elif isinstance(val, list):
+            _neat_empty_list(val)
+            if not val:
+                to_del.append(key)
+    for key in to_del:
+        del resource[key]
+
+
+def _neat_empty_list(lst):
+    for i in range(len(lst) - 1, -1, -1):
+        item = lst[i]
+        if isinstance(item, dict):
+            _neat_empty(item)
+            if not item:
+                lst.pop(i)
+        elif isinstance(item, list):
+            _neat_empty_list(item)
+            if not item:
+                lst.pop(i)
+
+
+if __name__ == "__main__":
+    main()
